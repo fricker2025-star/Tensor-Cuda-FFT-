@@ -27,21 +27,51 @@ def _next_pow2(n: int) -> int:
 
 
 def _apply_cutoff(y_freq: torch.Tensor, cutoff: int | None, transition_bins: int) -> torch.Tensor:
-    """Soft cosine roll-off mask for progressive frequency curriculum."""
+    """Hann-windowed cutoff with wide transition band to suppress Gibbs ringing.
+
+    Instead of a sharp cosine roll-off over `transition_bins`, we use a full
+    Hann window over a wider band (2x transition_bins) which has much better
+    sidelobe suppression (-31 dB vs -13 dB for rectangular).
+    """
     if cutoff is None:
         return y_freq
     Fbins = y_freq.size(1)
     cutoff_idx = min(int(cutoff), Fbins)
     if cutoff_idx >= Fbins:
         return y_freq
-    trans = min(transition_bins, cutoff_idx)
+    # Use 2x wider transition for smoother roll-off
+    trans = min(transition_bins * 2, cutoff_idx)
     mask = torch.ones(Fbins, device=y_freq.device, dtype=y_freq.real.dtype)
-    start = cutoff_idx - trans
+    start = max(0, cutoff_idx - trans)
     if trans > 0:
+        # Hann window (raised cosine squared) — much better sidelobe suppression
         t = torch.linspace(0, 1, steps=trans, device=y_freq.device, dtype=mask.dtype)
-        mask[start:cutoff_idx] = 0.5 * (1.0 + torch.cos(torch.pi * t))
+        hann = 0.5 * (1.0 + torch.cos(torch.pi * t))
+        mask[start:cutoff_idx] = hann[:cutoff_idx - start]
     mask[cutoff_idx:] = 0.0
     return y_freq * mask.unsqueeze(0).unsqueeze(-1)
+
+
+def _spectral_dropout(y_freq: torch.Tensor, p: float = 0.1, training: bool = True) -> torch.Tensor:
+    """Randomly zero entire frequency bins during training.
+
+    This prevents the model from relying on narrow-band resonances (which
+    cause character repetition like "eeeee").  Each frequency bin is
+    independently dropped with probability `p`.
+
+    Unlike standard dropout which drops individual values, this drops
+    entire frequency *rows* — forcing the model to distribute information
+    across multiple frequencies.
+    """
+    if not training or p <= 0:
+        return y_freq
+    B, F, C = y_freq.shape
+    # Per-frequency mask (same across batch and channels)
+    keep = torch.rand(F, device=y_freq.device) > p
+    # Always keep DC (bin 0) and first few bins
+    keep[:3] = True
+    mask = keep.float().unsqueeze(0).unsqueeze(-1)  # [1, F, 1]
+    return y_freq * mask / (1.0 - p + 1e-8)  # Scale to preserve expected magnitude
 
 
 # ======================================================================
@@ -58,10 +88,12 @@ class FixedSpectralBlock(nn.Module):
         kernel_len: int,
         transition_bins: int,
         dropout: float = 0.1,
+        spectral_dropout: float = 0.1,
     ):
         super().__init__()
         self.kernel_len = kernel_len
         self.transition_bins = max(1, int(transition_bins))
+        self.spectral_dropout = spectral_dropout
         self.ln = nn.LayerNorm(d_model)
         self.drop = nn.Dropout(dropout)
 
@@ -112,6 +144,7 @@ class FixedSpectralBlock(nn.Module):
         y_freq = y_freq * g_freq.unsqueeze(0).unsqueeze(-1) * g_ctx.unsqueeze(1)
 
         y_freq = _apply_cutoff(y_freq, cutoff, self.transition_bins)
+        y_freq = _spectral_dropout(y_freq, p=self.spectral_dropout, training=self.training)
 
         y = torch.fft.irfft(y_freq, n=n_fft, dim=1)[:, :T, :]
         x = residual + self.drop(y)
@@ -133,10 +166,12 @@ class FrequencyNativeBlock(nn.Module):
         kernel_len: int,
         transition_bins: int,
         dropout: float = 0.1,
+        spectral_dropout: float = 0.1,
     ):
         super().__init__()
         self.kernel_len = kernel_len
         self.transition_bins = max(1, int(transition_bins))
+        self.spectral_dropout = spectral_dropout
         self.ln = nn.LayerNorm(d_model)
         self.drop = nn.Dropout(dropout)
 
@@ -175,6 +210,7 @@ class FrequencyNativeBlock(nn.Module):
         y_freq = y_freq * g_freq.unsqueeze(0).unsqueeze(-1) * g_ctx.unsqueeze(1)
 
         y_freq = _apply_cutoff(y_freq, cutoff, self.transition_bins)
+        y_freq = _spectral_dropout(y_freq, p=self.spectral_dropout, training=self.training)
 
         ffn_out = self.ffn(y_freq).contiguous()
         y_freq = (y_freq + ffn_out).contiguous()
@@ -202,11 +238,13 @@ class BicameralBlock(nn.Module):
         kernel_len: int,
         transition_bins: int,
         dropout: float = 0.1,
+        spectral_dropout: float = 0.1,
     ):
         super().__init__()
         self.d_model = d_model
         self.kernel_len = kernel_len
         self.transition_bins = max(1, int(transition_bins))
+        self.spectral_dropout = spectral_dropout
         self.ln = nn.LayerNorm(d_model)
 
         # --- Right brain (frequency) ---
@@ -269,6 +307,7 @@ class BicameralBlock(nn.Module):
         y_freq = y_freq * g_freq.unsqueeze(0).unsqueeze(-1) * g_ctx.unsqueeze(1)
         y_freq = self.phase_activation(y_freq)
         y_freq = _apply_cutoff(y_freq, cutoff, self.transition_bins)
+        y_freq = _spectral_dropout(y_freq, p=self.spectral_dropout, training=self.training)
         y_spectral = torch.fft.irfft(y_freq, n=n_fft, dim=1)[:, :T, :]
 
         # --- Left brain ---

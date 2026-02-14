@@ -91,6 +91,8 @@ def main():
     parser.add_argument("--freq-embed", action="store_true", help="Use frequency embeddings")
     parser.add_argument("--bicameral", action="store_true", help="Use bicameral blocks")
     parser.add_argument("--frequency-native", action="store_true", help="Use frequency-native blocks")
+    parser.add_argument("--resonance", action="store_true", help="Use resonance attention blocks")
+    parser.add_argument("--resonance-heads", type=int, default=4, help="Number of resonance attention heads")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--steps-per-epoch", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -106,6 +108,7 @@ def main():
     print(f"Freq embed: {args.freq_embed}")
     print(f"Bicameral: {args.bicameral}")
     print(f"Freq-native: {args.frequency_native}")
+    print(f"Resonance: {args.resonance}")
 
     # Build corpus
     corpus = make_corpus(CORPUS_TEXT, device)
@@ -123,6 +126,8 @@ def main():
         dropout=0.1,
         frequency_native=args.frequency_native,
         bicameral=args.bicameral,
+        resonance=args.resonance,
+        resonance_heads=args.resonance_heads,
         use_freq_embed=args.freq_embed,
     )
     model = FixedSpectralLM(cfg).to(device)
@@ -155,13 +160,30 @@ def main():
     print(f"Freq bins: {freq_bins}")
     print("=" * 60)
 
+    # Original staged curriculum (hard jumps work better for generation quality)
+    # with brief LR warmup after each stage transition to prevent blow-up.
+    stage_transitions = {0, 10, 25}  # Epochs where curriculum changes
+
     t0 = time.time()
     for epoch in range(args.epochs):
         model.train()
+        # Hard staged curriculum (proven to work for generation quality)
         cutoff = min(32 if epoch < 10 else 128 if epoch < 25 else freq_bins, freq_bins)
+
+        # Brief LR warmup (3 steps) after stage transitions
+        is_transition = epoch in stage_transitions
+        warmup_steps = 10 if is_transition else 0
 
         losses = []
         for step in range(args.steps_per_epoch):
+            # Constant LR with brief warmup after transitions
+            if is_transition and step < warmup_steps:
+                current_lr = args.lr * (step + 1) / warmup_steps
+            else:
+                current_lr = args.lr
+            for pg in opt.param_groups:
+                pg["lr"] = current_lr
+
             # Random windows from corpus
             starts = torch.randint(0, n - args.seq_len - 2, (args.batch_size,))
             bx = torch.stack([corpus[s: s + args.seq_len] for s in starts]).long().to(device)

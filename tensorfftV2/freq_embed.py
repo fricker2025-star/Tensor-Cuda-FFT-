@@ -105,7 +105,9 @@ class FrequencyEmbedding(nn.Module):
         # 1. Look up spectral signatures → complex vectors
         mag = self.mag[token_ids]       # [B, T, F]
         phase = self.phase[token_ids]   # [B, T, F]
-        z_tok = torch.polar(mag.abs(), phase)  # [B, T, F] complex
+        # Clamp magnitudes to prevent spectral blow-up during training
+        clamped_mag = mag.abs().clamp(max=4.0)
+        z_tok = torch.polar(clamped_mag, phase)  # [B, T, F] complex
 
         # 2. Apply position-dependent phase rotation
         pos_rot = self.pos_rotation[:T]  # [T, F] complex

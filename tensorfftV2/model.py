@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from tensorfftV2.blocks import BicameralBlock, FixedSpectralBlock, FrequencyNativeBlock
 from tensorfftV2.freq_embed import FrequencyEmbedding
+from tensorfftV2.resonance import ResonanceBlock
 
 
 @dataclass
@@ -34,6 +35,8 @@ class ModelConfig:
     dropout: float = 0.1
     frequency_native: bool = False
     bicameral: bool = False
+    resonance: bool = False
+    resonance_heads: int = 4
     use_freq_embed: bool = False
 
 
@@ -60,21 +63,26 @@ class FixedSpectralLM(nn.Module):
             self.freq_embed = None
             self.out_proj = None
 
-        if cfg.bicameral:
+        if cfg.resonance:
+            block_cls = ResonanceBlock
+        elif cfg.bicameral:
             block_cls = BicameralBlock
         elif cfg.frequency_native:
             block_cls = FrequencyNativeBlock
         else:
             block_cls = FixedSpectralBlock
 
+        block_kwargs = dict(
+            seq_len=cfg.seq_len,
+            kernel_len=cfg.kernel_len,
+            transition_bins=cfg.transition_bins,
+            dropout=cfg.dropout,
+        )
+        if cfg.resonance:
+            block_kwargs["n_heads"] = cfg.resonance_heads
+
         self.blocks = nn.ModuleList([
-            block_cls(
-                cfg.d_model,
-                seq_len=cfg.seq_len,
-                kernel_len=cfg.kernel_len,
-                transition_bins=cfg.transition_bins,
-                dropout=cfg.dropout,
-            )
+            block_cls(cfg.d_model, **block_kwargs)
             for _ in range(cfg.n_layers)
         ])
         self.ln_f = nn.LayerNorm(cfg.d_model)
@@ -112,10 +120,25 @@ def generate(
     repetition_penalty: float = 1.25,
     repetition_window: int = 256,
     max_run_length: int = 6,
+    ngram_penalty: int = 12,
+    ngram_penalty_strength: float = 2.0,
     ascii_only: bool = True,
     cutoff: int | None = None,
     device: str = "cuda",
 ) -> str:
+    """Generate text with repetition, n-gram, and anti-stutter penalties.
+
+    Parameters
+    ----------
+    ngram_penalty : int
+        N-gram size for the no-repeat penalty.  Any token that would create
+        a repeated n-gram of this length is penalised.  Set to 0 to disable.
+        Default 12 (byte-level: ~2 words, preserving all common English
+        subword patterns while preventing phrase-level repetition).
+    ngram_penalty_strength : float
+        Logit penalty for repeated n-grams.  Default 2.0 (gentle nudge).
+        Use ``inf`` for hard ban.
+    """
     model.eval()
     seq_len = model.cfg.seq_len
     ctx = list(prompt.encode("utf-8", errors="ignore")) or [32]
@@ -131,6 +154,22 @@ def generate(
         masked[sorted_idx[:n_keep]] = logits_1d[sorted_idx[:n_keep]]
         return masked
 
+    def _ngram_banned_tokens(context: list[int], n: int) -> set[int]:
+        """Return set of token IDs that would create a repeated n-gram."""
+        if n <= 1 or len(context) < n - 1:
+            return set()
+        # Collect all (n-1)-grams and their continuations
+        ngrams: dict[tuple[int, ...], set[int]] = {}
+        for i in range(len(context) - n + 1):
+            prefix = tuple(context[i : i + n - 1])
+            continuation = context[i + n - 1]
+            if prefix not in ngrams:
+                ngrams[prefix] = set()
+            ngrams[prefix].add(continuation)
+        # Check what the current (n-1)-gram suffix is
+        current_prefix = tuple(context[-(n - 1) :])
+        return ngrams.get(current_prefix, set())
+
     for _ in range(max_new):
         x = torch.tensor([ctx[-seq_len:]], dtype=torch.long, device=device)
         logits = model(x, cutoff=cutoff)[0, -1].float()
@@ -140,12 +179,21 @@ def generate(
         for tok in set(recent):
             logits[tok] /= repetition_penalty
 
+        # N-gram penalty: penalise tokens that would create repeated n-grams
+        if ngram_penalty > 0:
+            banned = _ngram_banned_tokens(ctx, ngram_penalty)
+            for tok in banned:
+                if ngram_penalty_strength == float("inf"):
+                    logits[tok] = -float("inf")
+                else:
+                    logits[tok] -= ngram_penalty_strength
+
         # ASCII filter
         if ascii_only:
-            banned = torch.ones_like(logits, dtype=torch.bool)
-            banned[10] = False
-            banned[32:127] = False
-            logits[banned] = -float("inf")
+            banned_mask = torch.ones_like(logits, dtype=torch.bool)
+            banned_mask[10] = False
+            banned_mask[32:127] = False
+            logits[banned_mask] = -float("inf")
 
         # Anti-stutter
         if len(ctx) >= max_run_length and all(b == ctx[-1] for b in ctx[-max_run_length:]):
