@@ -4,6 +4,11 @@ tensorfftV2.model — FixedSpectralLM backbone + generation.
 The backbone stacks N spectral blocks (FixedSpectralBlock, FrequencyNativeBlock,
 or BicameralBlock) on top of a byte-level embedding (vocab=256) and produces
 logits via weight-tied output projection.
+
+Supports two embedding modes:
+  - ``use_freq_embed=False``: Standard ``nn.Embedding`` (default, weight-tied output).
+  - ``use_freq_embed=True``: ``FrequencyEmbedding`` — learnable spectral signatures
+    with position encoded via phase rotation.  Output head is a separate linear.
 """
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from tensorfftV2.blocks import BicameralBlock, FixedSpectralBlock, FrequencyNativeBlock
+from tensorfftV2.freq_embed import FrequencyEmbedding
 
 
 @dataclass
@@ -28,13 +34,31 @@ class ModelConfig:
     dropout: float = 0.1
     frequency_native: bool = False
     bicameral: bool = False
+    use_freq_embed: bool = False
 
 
 class FixedSpectralLM(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
-        self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.use_freq_embed = cfg.use_freq_embed
+
+        if cfg.use_freq_embed:
+            self.freq_embed = FrequencyEmbedding(
+                vocab_size=cfg.vocab_size,
+                d_model=cfg.d_model,
+                max_seq_len=cfg.seq_len + 64,
+            )
+            # Separate output projection (can't weight-tie with spectral embed)
+            self.out_proj = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+            nn.init.normal_(self.out_proj.weight, std=0.02)
+            # Keep a dummy .embed for compatibility with ChunkLM
+            self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+            self.embed.weight.requires_grad = False  # not used
+        else:
+            self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+            self.freq_embed = None
+            self.out_proj = None
 
         if cfg.bicameral:
             block_cls = BicameralBlock
@@ -58,10 +82,15 @@ class FixedSpectralLM(nn.Module):
     def forward(self, x: torch.Tensor, cutoff: int | None = None) -> torch.Tensor:
         """``x: [B, T] long`` → logits ``[B, T, V]``."""
         h = self.forward_hidden(x, cutoff=cutoff)
+        if self.out_proj is not None:
+            return self.out_proj(h)
         return torch.matmul(h, self.embed.weight.t())
 
     def forward_hidden(self, x: torch.Tensor, cutoff: int | None = None) -> torch.Tensor:
-        h = self.embed(x)
+        if self.use_freq_embed and self.freq_embed is not None:
+            h = self.freq_embed(x)
+        else:
+            h = self.embed(x)
         for blk in self.blocks:
             h = blk(h, cutoff=cutoff)
         return self.ln_f(h)
